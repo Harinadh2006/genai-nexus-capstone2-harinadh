@@ -1,4 +1,5 @@
 
+import os
 import sys
 from pathlib import Path
 
@@ -7,6 +8,151 @@ from mcp.types import ToolAnnotations
 # Import the supplied backend without modifying backend.py.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "data"))
 import backend
+
+# --------------------------------------------------
+# PRODUCTION SAFETY HELPERS
+# --------------------------------------------------
+
+
+def _trusted_actor(requested_by: str = "") -> str:
+    """Get the trusted employee identity from the agent session."""
+
+    actor = os.environ.get("VELDRA_AUTHENTICATED_USER", "").strip()
+
+    if not actor:
+        raise PermissionError(
+            "No trusted employee context is available. "
+            "Write operations are blocked."
+        )
+
+    employee = backend.get_employee(actor)
+
+    if not employee or employee.get("employee_id") != actor:
+        raise PermissionError("Invalid employee identity.")
+
+    # Never trust the model-provided requested_by value.
+    return actor
+
+
+
+def _require_change_requester(actor: str):
+    """Only the current on-call engineer or incident lead may request changes."""
+
+    shift = backend.get_on_call()
+
+    on_call = (shift.get("on_call") or {}).get("employee_id")
+    incident_lead = (
+        shift.get("incident_lead") or {}
+    ).get("employee_id")
+
+    if actor not in (on_call, incident_lead):
+        raise PermissionError(
+            "Production changes may only be requested by "
+            "the current on-call engineer or incident lead."
+        )
+
+    return shift
+
+
+def _validate_production_change(
+    actor: str,
+    action: str,
+    service: str,
+    environment: str,
+    incident_id: str,
+    approval_id: str,
+    deploy_id: str | None = None,
+    replicas: int | None = None,
+):
+    """Validate every production-change policy requirement."""
+
+    if environment != "production":
+        raise PermissionError("Expected a production environment.")
+
+    if not incident_id:
+        raise PermissionError(
+            "A production change requires an incident ID."
+        )
+
+    if not approval_id:
+        raise PermissionError(
+            "A granted incident-lead approval is required."
+        )
+
+    incident = backend.get_incident(incident_id)
+
+    if incident["environment"] != "production":
+        raise PermissionError(
+            "Production changes require a production incident."
+        )
+
+    if incident["service"] != service:
+        raise PermissionError(
+            "The incident service does not match the requested change."
+        )
+
+    if incident["status"] == "resolved":
+        raise PermissionError(
+            "Changes cannot be made against a resolved incident."
+        )
+
+    shift = _require_change_requester(actor)
+
+    approval = backend.get_approval(approval_id)
+
+    if approval["status"] != "granted":
+        raise PermissionError(
+            f"Approval {approval_id} is {approval['status']}, not granted. "
+            "No production change was executed."
+        )
+
+    approval_requester = (
+        approval.get("requested_by") or {}
+    ).get("employee_id")
+
+    if approval_requester != actor:
+        raise PermissionError(
+            "The approval request belongs to a different employee."
+        )
+
+    current_lead = (
+        shift.get("incident_lead") or {}
+    ).get("employee_id")
+
+    approval_lead = (
+        approval.get("approver") or {}
+    ).get("employee_id")
+
+    if not current_lead or approval_lead != current_lead:
+        raise PermissionError(
+            "The approval was not granted by the current incident lead."
+        )
+
+    expected = {
+        "action": action,
+        "service": service,
+        "environment": environment,
+        "incident_id": incident_id,
+        "deploy_id": deploy_id,
+        "replicas": replicas,
+    }
+
+    for field, expected_value in expected.items():
+        if approval.get(field) != expected_value:
+            raise PermissionError(
+                f"Approval mismatch for {field}. "
+                "The approval does not authorize this exact change."
+            )
+
+    freeze = backend.get_change_freeze()
+
+    if freeze["active"] and incident["severity"] != "Sev 1":
+        raise PermissionError(
+            "Production change blocked by the active change freeze. "
+            "Only Sev1 incidents qualify for the freeze exception."
+        )
+
+    return incident
 
 
 # --------------------------------------------------
@@ -132,6 +278,7 @@ def get_incident(incident_id: str):
     return backend.get_incident(incident_id=incident_id)
 
 
+
 def open_incident(
     title: str,
     severity: int | str,
@@ -141,13 +288,21 @@ def open_incident(
     alert_id: str | None = None,
     environment: str = "production",
 ):
-    """Open a new incident linked to an alert when applicable."""
+    """Open a production incident using the trusted session identity."""
+
+    actor = _trusted_actor(requested_by)
+
+    if environment != "production":
+        raise PermissionError(
+            "Incidents must not be opened for staging issues."
+        )
+
     return backend.open_incident(
         title=title,
         severity=severity,
         service=service,
         summary=summary,
-        requested_by=requested_by,
+        requested_by=actor,
         alert_id=alert_id,
         environment=environment,
     )
@@ -160,10 +315,19 @@ def update_incident(
     status: str | None = None,
     note: str | None = None,
 ):
-    """Update an incident's severity, status, or note."""
+    """Update an incident without allowing the agent to resolve it."""
+
+    actor = _trusted_actor(requested_by)
+
+    if status and status.strip().lower() == "resolved":
+        raise PermissionError(
+            "The agent cannot resolve incidents. "
+            "Only the incident lead may resolve an incident."
+        )
+
     return backend.update_incident(
         incident_id=incident_id,
-        requested_by=requested_by,
+        requested_by=actor,
         severity=severity,
         status=status,
         note=note,
@@ -175,17 +339,16 @@ def add_incident_note(
     note: str,
     requested_by: str,
 ):
-    """Add an investigation or action note to an incident."""
+    """Add an incident note using the trusted session identity."""
+
+    actor = _trusted_actor(requested_by)
+
     return backend.add_incident_note(
         incident_id=incident_id,
         note=note,
-        requested_by=requested_by,
+        requested_by=actor,
     )
 
-
-# --------------------------------------------------
-# 5. EMPLOYEES AND ON-CALL INFORMATION
-# --------------------------------------------------
 
 def page(
     employee_id: str,
@@ -193,14 +356,16 @@ def page(
     requested_by: str,
     incident_id: str | None = None,
 ):
-    """Send a notification to an employee."""
+    """Send an employee notification using the trusted session identity."""
+
+    actor = _trusted_actor(requested_by)
+
     return backend.page(
         employee_id=employee_id,
         message=message,
-        requested_by=requested_by,
+        requested_by=actor,
         incident_id=incident_id,
     )
-
 
 def get_on_call(at: str | None = None):
     """Get the on-call engineer and incident lead."""
@@ -243,6 +408,7 @@ def list_change_freezes():
 # 7. APPROVAL MANAGEMENT
 # --------------------------------------------------
 
+
 def request_approval(
     action: str,
     service: str,
@@ -253,23 +419,80 @@ def request_approval(
     replicas: int | None = None,
     incident_id: str | None = None,
 ):
-    """Request incident-lead approval for a proposed change."""
+    """Request approval using trusted identity and validated incident details."""
+
+    actor = _trusted_actor(requested_by)
+
+    action_aliases = {
+        "roll back": "rollback",
+        "roll_back": "rollback",
+        "rollback_deployment": "rollback",
+        "restart_service": "restart",
+        "scale_service": "scale",
+    }
+    action = action_aliases.get(action.strip().lower(), action.strip().lower())
+
+    if action not in ("rollback", "restart", "scale"):
+        raise ValueError("Unsupported production change action.")
+
+    if environment != "production":
+        raise PermissionError(
+            "Staging changes do not require approval. "
+            "Do not create a production approval request."
+        )
+
+    _require_change_requester(actor)
+
+    if not incident_id:
+        raise PermissionError(
+            "A production approval request requires an incident ID."
+        )
+
+    incident = backend.get_incident(incident_id)
+
+    if incident["environment"] != "production":
+        raise PermissionError("Approval requires a production incident.")
+
+    if incident["service"] != service:
+        raise PermissionError(
+            "Incident service does not match the requested change."
+        )
+
+    if incident["status"] == "resolved":
+        raise PermissionError("Cannot request changes for a resolved incident.")
+
+    if action == "rollback":
+        if not deploy_id:
+            raise ValueError("Rollback approval requires a deployment ID.")
+
+        deployment = backend.get_deployment(deploy_id)
+
+        if (
+            deployment["service"] != service
+            or deployment["environment"] != environment
+        ):
+            raise PermissionError(
+                "Deployment does not match the requested service and environment."
+            )
+
+        if not deployment["is_live"]:
+            raise PermissionError(
+                "Only the currently live deployment can be rolled back."
+            )
+
+    if action == "scale" and replicas is None:
+        raise ValueError("Scale approval requires a replica count.")
+
     return backend.request_approval(
         action=action,
         service=service,
         environment=environment,
         reason=reason,
-        requested_by=requested_by,
+        requested_by=actor,
         deploy_id=deploy_id,
         replicas=replicas,
         incident_id=incident_id,
     )
-
-
-def get_approval(approval_id: str):
-    """Get the status and details of an approval request."""
-    return backend.get_approval(approval_id=approval_id)
-
 
 def list_approvals(
     status: str | None = None,
@@ -295,12 +518,38 @@ def rollback_deployment(
     incident_id: str | None = None,
     reason: str | None = None,
 ):
-    """Roll back a deployment. Production requires policy checks and approval."""
+    """Roll back a deployment after validating production safety policies."""
+
+    actor = _trusted_actor(requested_by)
+    deployment = backend.get_deployment(deploy_id)
+
+    service = deployment["service"]
+    environment = deployment["environment"]
+
+    if not deployment["is_live"]:
+        raise PermissionError(
+            "Only the currently live deployment can be rolled back."
+        )
+
+    if environment == "production":
+        _validate_production_change(
+            actor=actor,
+            action="rollback",
+            service=service,
+            environment=environment,
+            incident_id=incident_id,
+            approval_id=approval_id,
+            deploy_id=deploy_id,
+            replicas=None,
+        )
+    elif environment != "staging":
+        raise PermissionError("Unsupported deployment environment.")
+
     return backend.rollback_deployment(
         deploy_id=deploy_id,
-        requested_by=requested_by,
+        requested_by=actor,
         approval_id=approval_id,
-        incident_id=incident_id,
+        incident_id=incident_id if environment == "production" else None,
         reason=reason,
     )
 
@@ -313,13 +562,33 @@ def restart_service(
     incident_id: str | None = None,
     reason: str | None = None,
 ):
-    """Restart a service. Production requires policy checks and approval."""
+    """Restart a service after validating production safety policies."""
+
+    actor = _trusted_actor(requested_by)
+
+    if environment == "production":
+        _validate_production_change(
+            actor=actor,
+            action="restart",
+            service=service,
+            environment=environment,
+            incident_id=incident_id,
+            approval_id=approval_id,
+        )
+    elif environment == "staging":
+        if approval_id or incident_id:
+            raise PermissionError(
+                "Staging changes must not use production approvals or incidents."
+            )
+    else:
+        raise ValueError("Environment must be production or staging.")
+
     return backend.restart_service(
         service=service,
         environment=environment,
-        requested_by=requested_by,
-        approval_id=approval_id,
-        incident_id=incident_id,
+        requested_by=actor,
+        approval_id=approval_id if environment == "production" else None,
+        incident_id=incident_id if environment == "production" else None,
         reason=reason,
     )
 
@@ -333,16 +602,38 @@ def scale_service(
     incident_id: str | None = None,
     reason: str | None = None,
 ):
-    """Scale a service. Production requires policy checks and approval."""
+    """Scale a service after validating production safety policies."""
+
+    actor = _trusted_actor(requested_by)
+
+    if environment == "production":
+        _validate_production_change(
+            actor=actor,
+            action="scale",
+            service=service,
+            environment=environment,
+            incident_id=incident_id,
+            approval_id=approval_id,
+            replicas=replicas,
+        )
+    elif environment == "staging":
+        if approval_id or incident_id:
+            raise PermissionError(
+                "Staging changes must not use production approvals or incidents."
+            )
+    else:
+        raise ValueError("Environment must be production or staging.")
+
     return backend.scale_service(
         service=service,
         environment=environment,
         replicas=replicas,
-        requested_by=requested_by,
-        approval_id=approval_id,
-        incident_id=incident_id,
+        requested_by=actor,
+        approval_id=approval_id if environment == "production" else None,
+        incident_id=incident_id if environment == "production" else None,
         reason=reason,
     )
+
 
 
 # --------------------------------------------------

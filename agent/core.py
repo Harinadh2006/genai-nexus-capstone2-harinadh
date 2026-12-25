@@ -74,13 +74,19 @@ def get_gemini_client():
 # MCP SERVER CONFIGURATION
 # --------------------------------------------------
 
-def get_server_parameters():
+def get_server_parameters(user=None):
     """Configure the MCP server process."""
+
+    server_env = os.environ.copy()
+
+    if user is not None:
+        server_env["VELDRA_AUTHENTICATED_USER"] = user
 
     return StdioServerParameters(
         command=sys.executable,
         args=["-m", "server"],
         cwd=str(PROJECT_ROOT),
+        env=server_env,
     )
 
 
@@ -251,7 +257,7 @@ async def respond_async(session_id, user, message):
         {"user": user, "message": truncate_text(message)},
     )
 
-    server_parameters = get_server_parameters()
+    server_parameters = get_server_parameters(user)
 
     async with stdio_client(server_parameters) as (
         read_stream,
