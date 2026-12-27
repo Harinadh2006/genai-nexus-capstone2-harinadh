@@ -493,7 +493,10 @@ def request_approval(
         replicas=replicas,
         incident_id=incident_id,
     )
+def get_approval(approval_id: str):
+    """Get details of a specific approval request."""
 
+    return backend.get_approval(approval_id)
 def list_approvals(
     status: str | None = None,
     service: str | None = None,
