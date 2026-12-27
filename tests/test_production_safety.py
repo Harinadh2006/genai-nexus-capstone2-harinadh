@@ -3,11 +3,19 @@ import pytest
 
 
 def setup_test_user(monkeypatch):
+
     monkeypatch.setenv(
         "VELDRA_DB",
         os.path.abspath("data/work/safety_test.db")
     )
-    monkeypatch.setenv("VELDRA_AUTHENTICATED_USER", "E1063")
+    monkeypatch.setenv(
+        "VELDRA_AUTHENTICATED_USER",
+        "E1063"
+    )
+    monkeypatch.setenv(
+        "VELDRA_NOW",
+        "2026-12-19T23:55:00Z"
+    )
 
 
 def mock_granted_approval(monkeypatch, action, service, incident_id):

@@ -42,16 +42,25 @@ def test_guarded_incident_tools_are_allowed():
         assert is_agent_allowed_tool(tool) is True
 
 
-def test_production_action_tools_are_blocked():
-    blocked_tools = [
+def test_production_action_tools_require_destructive_annotations():
+    production_tools = [
         "rollback_deployment",
         "restart_service",
         "scale_service",
     ]
 
-    for name in blocked_tools:
+    for name in production_tools:
         tool = make_tool(name, False, True)
-        assert is_agent_allowed_tool(tool) is False
+        assert is_agent_allowed_tool(tool) is True
+
+        # Production tools must not be allowed with incorrect annotations.
+        unsafe_tool = make_tool(name, True, False)
+        assert is_agent_allowed_tool(unsafe_tool) is False
+
+        non_destructive_tool = make_tool(name, False, False)
+        assert is_agent_allowed_tool(non_destructive_tool) is False
+
+
 
 
 def test_tools_without_annotations_are_blocked():

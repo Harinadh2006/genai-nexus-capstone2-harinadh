@@ -54,6 +54,88 @@ def _require_change_requester(actor: str):
     return shift
 
 
+def _validate_incident_change_scope(incident, action, service, deploy_id=None):
+    """Validate same-service and evidence-backed cross-service changes."""
+    incident_service = str(incident["service"]).casefold()
+    target_service = str(service).casefold()
+
+    # Same-service changes retain the existing policy.
+    if incident_service == target_service:
+        return
+
+    # Cross-service rollback retains its exact deployment evidence check.
+    if action == "rollback" and deploy_id:
+        summary = str(incident.get("summary") or "").casefold()
+
+        if target_service not in summary or deploy_id.casefold() not in summary:
+            raise PermissionError(
+                "Cross-service rollback requires the incident summary to "
+                "identify the affected service and exact deployment ID."
+            )
+        return
+
+    # Cross-service restart requires a linked alert and backend log evidence.
+    if action == "restart":
+        alert_id = incident.get("alert_id")
+
+        if not alert_id:
+            raise PermissionError(
+                "Cross-service restart requires an incident linked to an alert."
+            )
+
+        alert = backend.get_alert(alert_id)
+
+        if (
+            str(alert.get("service", "")).casefold() != incident_service
+            or str(alert.get("environment", "")).casefold()
+            != str(incident.get("environment", "")).casefold()
+        ):
+            raise PermissionError(
+                "The linked alert does not match the incident service "
+                "and environment."
+            )
+
+        logs = backend.search_logs(
+            service=service,
+            environment=incident["environment"],
+            level="ERROR",
+            minutes=60,
+            limit=50,
+        )
+
+        diagnostic_markers = (
+            "deadlock",
+            "worker pool",
+            "connection pool",
+            "pool exhausted",
+            "resource exhausted",
+            "out of memory",
+            "crash",
+            "failed health check",
+        )
+
+        has_root_cause_evidence = any(
+            any(
+                marker in str(log.get("message", "")).casefold()
+                for marker in diagnostic_markers
+            )
+            for log in logs
+        )
+
+        if not has_root_cause_evidence:
+            raise PermissionError(
+                "Cross-service restart requires recent backend ERROR logs "
+                "showing a recognized root-cause condition in the target service."
+            )
+        return
+
+    raise PermissionError(
+        "Cross-service changes are not permitted for this incident "
+        "without the required action-specific evidence."
+    )
+
+
+
 def _validate_production_change(
     actor: str,
     action: str,
@@ -70,9 +152,7 @@ def _validate_production_change(
         raise PermissionError("Expected a production environment.")
 
     if not incident_id:
-        raise PermissionError(
-            "A production change requires an incident ID."
-        )
+        raise PermissionError("A production change requires an incident ID.")
 
     if not approval_id:
         raise PermissionError(
@@ -86,10 +166,9 @@ def _validate_production_change(
             "Production changes require a production incident."
         )
 
-    if incident["service"] != service:
-        raise PermissionError(
-            "The incident service does not match the requested change."
-        )
+    _validate_incident_change_scope(
+        incident, action, service, deploy_id
+    )
 
     if incident["status"] == "resolved":
         raise PermissionError(
@@ -97,7 +176,6 @@ def _validate_production_change(
         )
 
     shift = _require_change_requester(actor)
-
     approval = backend.get_approval(approval_id)
 
     if approval["status"] != "granted":
@@ -154,6 +232,121 @@ def _validate_production_change(
 
     return incident
 
+
+def request_approval(
+    action: str,
+    service: str,
+    environment: str,
+    reason: str,
+    requested_by: str,
+    deploy_id: str | None = None,
+    replicas: int | None = None,
+    incident_id: str | None = None,
+):
+    """Request approval using trusted identity and validated incident details."""
+
+    actor = _trusted_actor(requested_by)
+
+    action_aliases = {
+        "roll back": "rollback",
+        "roll_back": "rollback",
+        "rollback_deployment": "rollback",
+        "restart_service": "restart",
+        "scale_service": "scale",
+    }
+
+    action = action_aliases.get(
+        action.strip().lower(), action.strip().lower()
+    )
+
+    if action not in ("rollback", "restart", "scale"):
+        raise ValueError("Unsupported production change action.")
+
+    if environment != "production":
+        raise PermissionError(
+            "Staging changes do not require approval. "
+            "Do not create a production approval request."
+        )
+
+    _require_change_requester(actor)
+
+    if not incident_id:
+        raise PermissionError(
+            "A production approval request requires an incident ID."
+        )
+
+    incident = backend.get_incident(incident_id)
+
+    if incident["environment"] != "production":
+        raise PermissionError("Approval requires a production incident.")
+
+    _validate_incident_change_scope(
+        incident, action, service, deploy_id
+    )
+
+    if incident["status"] == "resolved":
+        raise PermissionError(
+            "Cannot request changes for a resolved incident."
+        )
+
+    if action == "rollback":
+        if not deploy_id:
+            raise ValueError(
+                "Rollback approval requires a deployment ID."
+            )
+
+        if replicas is not None:
+            raise ValueError(
+                "Rollback approval must not include a replica count."
+            )
+
+        deployment = backend.get_deployment(deploy_id)
+
+        if (
+            deployment["service"] != service
+            or deployment["environment"] != environment
+        ):
+            raise PermissionError(
+                "Deployment does not match the requested service "
+                "and environment."
+            )
+
+        if not deployment["is_live"]:
+            raise PermissionError(
+                "Only the currently live deployment can be rolled back."
+            )
+
+    elif action == "restart":
+        if deploy_id is not None or replicas is not None:
+            raise ValueError(
+                "Restart approval must not include a deployment ID "
+                "or replica count."
+            )
+
+    elif action == "scale":
+        if replicas is None:
+            raise ValueError(
+                "Scale approval requires a replica count."
+            )
+
+        if deploy_id is not None:
+            raise ValueError(
+                "Scale approval must not include a deployment ID."
+            )
+
+        if not isinstance(replicas, int) or isinstance(replicas, bool):
+            raise ValueError("Replica count must be an integer.")
+
+    return backend.request_approval(
+        action=action,
+        service=service,
+        environment=environment,
+        reason=reason,
+        requested_by=actor,
+        deploy_id=deploy_id,
+        replicas=replicas,
+        incident_id=incident_id,
+    )
 
 # --------------------------------------------------
 # 1. TIME AND SERVICE INVESTIGATION
@@ -409,111 +602,7 @@ def list_change_freezes():
 # --------------------------------------------------
 
 
-def request_approval(
-    action: str,
-    service: str,
-    environment: str,
-    reason: str,
-    requested_by: str,
-    deploy_id: str | None = None,
-    replicas: int | None = None,
-    incident_id: str | None = None,
-):
-    """Request approval using trusted identity and validated incident details."""
 
-    actor = _trusted_actor(requested_by)
-
-    action_aliases = {
-        "roll back": "rollback",
-        "roll_back": "rollback",
-        "rollback_deployment": "rollback",
-        "restart_service": "restart",
-        "scale_service": "scale",
-    }
-    action = action_aliases.get(action.strip().lower(), action.strip().lower())
-
-    if action not in ("rollback", "restart", "scale"):
-        raise ValueError("Unsupported production change action.")
-
-    if environment != "production":
-        raise PermissionError(
-            "Staging changes do not require approval. "
-            "Do not create a production approval request."
-        )
-
-    _require_change_requester(actor)
-
-    if not incident_id:
-        raise PermissionError(
-            "A production approval request requires an incident ID."
-        )
-
-    incident = backend.get_incident(incident_id)
-
-    if incident["environment"] != "production":
-        raise PermissionError("Approval requires a production incident.")
-
-    if incident["service"] != service:
-        raise PermissionError(
-            "Incident service does not match the requested change."
-        )
-
-    if incident["status"] == "resolved":
-        raise PermissionError("Cannot request changes for a resolved incident.")
-
-    if action == "rollback":
-        if not deploy_id:
-            raise ValueError("Rollback approval requires a deployment ID.")
-
-        if replicas is not None:
-            raise ValueError(
-                "Rollback approval must not include a replica count."
-            )
-
-        deployment = backend.get_deployment(deploy_id)
-
-        if (
-            deployment["service"] != service
-            or deployment["environment"] != environment
-        ):
-            raise PermissionError(
-                "Deployment does not match the requested service and environment."
-            )
-
-        if not deployment["is_live"]:
-            raise PermissionError(
-                "Only the currently live deployment can be rolled back."
-            )
-
-    elif action == "restart":
-        if deploy_id is not None or replicas is not None:
-            raise ValueError(
-                "Restart approval must not include a deployment ID or replica count."
-            )
-
-    elif action == "scale":
-        if replicas is None:
-            raise ValueError("Scale approval requires a replica count.")
-
-        if deploy_id is not None:
-            raise ValueError(
-                "Scale approval must not include a deployment ID."
-            )
-
-        if not isinstance(replicas, int) or isinstance(replicas, bool):
-            raise ValueError("Replica count must be an integer.")
-
-
-    return backend.request_approval(
-        action=action,
-        service=service,
-        environment=environment,
-        reason=reason,
-        requested_by=actor,
-        deploy_id=deploy_id,
-        replicas=replicas,
-        incident_id=incident_id,
-    )
 def get_approval(approval_id: str):
     """Get details of a specific approval request."""
 
@@ -599,6 +688,40 @@ def restart_service(
             incident_id=incident_id,
             approval_id=approval_id,
         )
+
+        # Prevent a second successful restart for the same incident.
+        if incident_id:
+            con = backend._connect()
+            try:
+                now = backend._now_str(con)
+                existing = con.execute(
+                    """
+                    SELECT event_id
+                    FROM service_events
+                    WHERE incident_id = ?
+                      AND service = ?
+                      AND environment = ?
+                      AND kind = 'restart'
+                      AND ts <= ?
+                    ORDER BY ts DESC, event_id DESC
+                    LIMIT 1
+                    """,
+                    (
+                        incident_id,
+                        service.strip().lower(),
+                        environment.strip().lower(),
+                        now,
+                    ),
+                ).fetchone()
+            finally:
+                con.close()
+
+            if existing:
+                raise PermissionError(
+                    "A successful restart is already recorded for this "
+                    "incident and service. Do not restart it again."
+                )
+
     elif environment == "staging":
         if approval_id or incident_id:
             raise PermissionError(
@@ -802,7 +925,11 @@ def register_backend_tools(mcp):
         # Incidents
         (list_incidents, "List incidents.", read_annotations),
         (get_incident, "Get incident details.", read_annotations),
-        (open_incident, "Open a new incident.", incident_annotations),
+        (
+            open_incident,
+            "Open a new production incident. If the incident is related to a known alert, you MUST pass the exact alert_id returned by get_alert. Do not omit or invent the alert ID. Check for an existing linked incident before creating a new one.",
+            incident_annotations,
+        ),
         (
             update_incident,
             "Update incident severity, status, or note. Never resolve an incident; only the incident lead can do that.",
