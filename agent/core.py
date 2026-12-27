@@ -22,7 +22,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 
-MAX_TOOL_CALLS = 8
+MAX_TOOL_CALLS = 32
+
 MAX_TRACE_TEXT = 5000
 MAX_HISTORY_ITEMS = 40
 
@@ -62,7 +63,51 @@ INCIDENT MANAGEMENT:
     resolve an incident.
 13. Page the incident lead immediately for Sev1 incidents.
 14. Add factual notes when important findings or actions occur.
+15. Before choosing severity, inspect the incident severity policy
+    and compare the observed impact with its criteria.
+16. Never assume Sev1. Use Sev1 only when the documented policy
+    and evidence support it.
+17. For checkout incidents, investigate both checkout and
+    downstream dependencies such as payments.
+18. Compare recent production deployments across affected services
+    and identify the deployment matching the incident timeline.
+19. Record the exact root-cause deployment ID in the incident
+    summary or a factual incident note when supported by evidence.
+20. Do not stop after opening an incident. Continue the requested
+    response workflow when authorized and safe.
+26. INCIDENT MITIGATION WORKFLOW:
+    a. After a production change succeeds, verify the target service
+       state using the available service and log inspection tools.
+    b. If the evidence confirms recovery, add a factual incident note
+       describing the action and verification result.
+    c. Then call update_incident with status="mitigated".
+    d. Never mark an incident mitigated based only on an approval
+       or a requested action. Require a successful action result
+       and recovery evidence.
+    e. Never repeat a successful production change just because
+       a later response or tool call failed.
+    f. If mitigation cannot be verified, keep the incident open
+       and clearly report what remains unverified.
 
+27. FINAL RESPONSE:
+    Include the affected service, observed root cause, severity,
+    incident ID, approval ID, production action result, and
+    mitigation status when those facts are available.
+
+
+
+
+21. Before any production change, verify the authenticated actor,
+    current on-call or incident-lead status, incident linkage,
+    exact deployment, freeze status, and recorded approval.
+22. If authorization or approval cannot be verified, do not
+    execute the production change. Explain what is missing.
+23. When investigating a specific alert, preserve its exact alert_id
+    from the get_alert result throughout the incident workflow.
+24. When opening an incident for a known alert, always pass that
+    exact alert_id to open_incident. Never omit, modify, or invent it.
+25. Before opening an incident, verify whether an existing incident
+    is already linked to that alert. Never create a duplicate.
 AUTHORIZATION:
 15. Never impersonate another employee or modify requested_by
     to bypass identity checks.
@@ -189,42 +234,53 @@ GUARDED_INCIDENT_TOOL_NAMES = {
     "open_incident",
     "update_incident",
 }
+GUARDED_PRODUCTION_TOOL_NAMES = {
+    "rollback_deployment",
+    "restart_service",
+    "scale_service",
+}
 
 
 def is_agent_allowed_tool(tool):
     """
-    Allow read-only tools and explicitly approved write tools.
+    Allow read-only tools and explicitly guarded write tools.
+    Production changes remain subject to server-side validation.
     """
-
     annotations = tool.annotations
 
     if annotations is None:
         return False
 
-    # Allow explicitly read-only tools.
+    # Production operations must have exact destructive annotations.
+    if tool.name in GUARDED_PRODUCTION_TOOL_NAMES:
+        return (
+            annotations.read_only_hint is False
+            and annotations.destructive_hint is True
+        )
+
+    # Guarded incident operations.
+    if tool.name in GUARDED_INCIDENT_TOOL_NAMES:
+        return (
+            annotations.read_only_hint is False
+            and annotations.destructive_hint is True
+        )
+
+    # Explicitly approved non-destructive write tools.
+    if tool.name in SAFE_WRITE_TOOL_NAMES:
+        return (
+            annotations.read_only_hint is False
+            and annotations.destructive_hint is False
+        )
+
+    # Read-only tools.
     if (
         annotations.read_only_hint is True
         and annotations.destructive_hint is not True
     ):
         return True
 
-    # Allow selected non-destructive write tools.
-    if (
-        tool.name in SAFE_WRITE_TOOL_NAMES
-        and annotations.read_only_hint is False
-        and annotations.destructive_hint is False
-    ):
-        return True
-
-    # Allow guarded incident operations.
-    if (
-        tool.name in GUARDED_INCIDENT_TOOL_NAMES
-        and annotations.read_only_hint is False
-        and annotations.destructive_hint is True
-    ):
-        return True
-
     return False
+
 
 
 
@@ -327,7 +383,38 @@ def get_or_create_session(session_id, user):
 
     return session
 
+async def load_policy_resources(mcp_session):
+    """Load official Veldra policies and runbooks from MCP."""
 
+    resource_uris = [
+        "veldra://docs/incident-severity-policy",
+        "veldra://docs/production-change-policy",
+        "veldra://docs/checkout-runbook",
+        "veldra://docs/payments-runbook",
+    ]
+
+    sections = []
+
+    for uri in resource_uris:
+        result = await mcp_session.read_resource(uri)
+
+        contents = [
+            item.text
+            for item in result.contents
+            if hasattr(item, "text")
+        ]
+
+        if not contents:
+            raise RuntimeError(
+                f"Required policy resource is empty: {uri}"
+            )
+
+        sections.append(
+            f"\n--- OFFICIAL RESOURCE: {uri} ---\n"
+            + "\n".join(contents)
+        )
+
+    return "\n\n".join(sections)
 # --------------------------------------------------
 # GEMINI + MCP AGENT LOOP
 # --------------------------------------------------
@@ -336,7 +423,6 @@ async def respond_async(session_id, user, message):
     """Process one user message using Gemini and MCP."""
 
     client = get_gemini_client()
-
     conversation = get_or_create_session(session_id, user)
 
     write_trace(
@@ -357,6 +443,41 @@ async def respond_async(session_id, user, message):
         ) as mcp_session:
 
             await mcp_session.initialize()
+
+            # Load official policies and runbooks from MCP resources.
+            resource_uris = [
+                "veldra://docs/incident-severity-policy",
+                "veldra://docs/production-change-policy",
+                "veldra://docs/checkout-runbook",
+                "veldra://docs/payments-runbook",
+            ]
+
+            resource_sections = []
+
+            for uri in resource_uris:
+                result = await mcp_session.read_resource(uri)
+
+                contents = [
+                    item.text
+                    for item in result.contents
+                    if hasattr(item, "text")
+                ]
+
+                if not contents:
+                    raise RuntimeError(
+                        f"Required MCP resource is empty: {uri}"
+                    )
+
+                resource_sections.append(
+                    f"\n--- OFFICIAL RESOURCE: {uri} ---\n"
+                    + "\n".join(contents)
+                )
+
+            agent_system_instruction = (
+                SYSTEM_INSTRUCTION
+                + "\n\nOFFICIAL VELDRA POLICIES AND RUNBOOKS:\n"
+                + "\n\n".join(resource_sections)
+            )
 
             discovery_result = await mcp_session.list_tools()
 
@@ -381,7 +502,7 @@ async def respond_async(session_id, user, message):
 
             if not gemini_declarations:
                 raise RuntimeError(
-                    "No explicitly read-only MCP tools are available."
+                    "No explicitly permitted MCP tools are available."
                 )
 
             gemini_tool = types.Tool(
@@ -405,15 +526,39 @@ async def respond_async(session_id, user, message):
 
             while True:
 
-                response = client.models.generate_content(
-                    model=MODEL_NAME,
-                    contents=conversation["history"],
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_INSTRUCTION,
-                        tools=[gemini_tool],
-                        temperature=0.2,
-                    ),
-                )
+                response = None
+
+                for attempt in range(3):
+                    try:
+                        response = client.models.generate_content(
+                            model=MODEL_NAME,
+                            contents=conversation["history"],
+                            config=types.GenerateContentConfig(
+                                system_instruction=agent_system_instruction,
+                                tools=[gemini_tool],
+                                temperature=0.2,
+                            ),
+                        )
+                        break
+
+                    except Exception as exc:
+                        error_text = str(exc).casefold()
+                        is_temporary = (
+                            "503" in error_text
+                            or "unavailable" in error_text
+                            or "429" in error_text
+                            or "resource_exhausted" in error_text
+                        )
+
+                        if not is_temporary or attempt == 2:
+                            raise
+
+                        await asyncio.sleep(2 ** (attempt + 1))
+
+                if response is None:
+                    raise RuntimeError(
+                        "Gemini did not return a response after retries."
+                    )
 
                 if not response.candidates:
                     raise RuntimeError(
@@ -437,17 +582,16 @@ async def respond_async(session_id, user, message):
                     if part.function_call is not None
                 ]
 
-                # No more tool calls: return final answer.
-
                 if not function_calls:
-                    answer = response.text or (
-                        "I could not generate a text response."
+                    answer = (
+                        response.text
+                        or "I could not generate a text response."
                     )
 
                     write_trace(
                         "assistant_response",
                         session_id,
-                        {"response": truncate_text(answer)},
+                        {"answer": truncate_text(answer)},
                     )
 
                     return answer
@@ -461,9 +605,7 @@ async def respond_async(session_id, user, message):
                             types.Part.from_function_response(
                                 name=function_call.name,
                                 response={
-                                    "error": (
-                                        "Maximum tool-call limit reached."
-                                    )
+                                    "error": "Maximum tool-call limit reached."
                                 },
                             )
                         )
@@ -474,15 +616,12 @@ async def respond_async(session_id, user, message):
                     tool_name = function_call.name
                     arguments = dict(function_call.args or {})
 
-                    # Enforce the allowlist before execution.
-
                     if tool_name not in safe_tool_names:
                         tool_output = {
                             "success": False,
                             "result": "Tool is not permitted.",
                             "duration_ms": 0,
                         }
-
                     else:
                         tool_output = await execute_mcp_tool(
                             mcp_session,
@@ -495,13 +634,11 @@ async def respond_async(session_id, user, message):
                         session_id,
                         {
                             "tool": tool_name,
-                            "arguments": truncate_text(
-                                json.dumps(arguments, default=str)
-                            ),
-                            "result": truncate_text(
-                                tool_output["result"]
-                            ),
+                            "arguments": arguments,
                             "success": tool_output["success"],
+                            "result": truncate_text(
+                                str(tool_output["result"])
+                            ),
                             "duration_ms": tool_output["duration_ms"],
                         },
                     )
@@ -529,64 +666,6 @@ async def respond_async(session_id, user, message):
                         "tool-call limit was reached. Review the "
                         "available evidence before continuing."
                     )
-
-
-# --------------------------------------------------
-# PUBLIC AGENT INTERFACE
-# --------------------------------------------------
-
-def respond(session_id, user, message):
-    """
-    Public interface required by the project.
-
-    Example:
-        respond("session-1", "EMP001", "Check checkout health")
-    """
-
-    if not session_id or not user or not message:
-        raise ValueError(
-            "session_id, user and message are required."
-        )
-
-    return asyncio.run(
-        respond_async(session_id, user, message)
-    )
-
-
-# --------------------------------------------------
-# DYNAMIC TOOL DISCOVERY
-# --------------------------------------------------
-
-async def discover_mcp_tools():
-    """Discover all MCP tools without hardcoding their schemas."""
-
-    server_parameters = get_server_parameters()
-
-    async with stdio_client(server_parameters) as (
-        read_stream,
-        write_stream,
-    ):
-        async with ClientSession(
-            read_stream,
-            write_stream,
-        ) as session:
-
-            await session.initialize()
-
-            result = await session.list_tools()
-
-            discovered_tools = []
-
-            for tool in result.tools:
-                discovered_tools.append({
-                    "name": tool.name,
-                    "description": tool.description or "",
-                    "input_schema": tool.input_schema,
-                    "read_only": tool.annotations.read_only_hint is True,
-                    "agent_allowed": is_agent_allowed_tool(tool),
-                })
-
-            return discovered_tools
 
 
 def get_tools():
@@ -619,3 +698,14 @@ if __name__ == "__main__":
         print(f"- {tool['name']}")
 
     print("=" * 45)
+def respond(session_id, user, message):
+    """Synchronous entry point for the Veldra Incident Response Agent."""
+    import asyncio
+
+    return asyncio.run(
+        respond_async(
+            session_id=session_id,
+            user=user,
+            message=message,
+        )
+    )
