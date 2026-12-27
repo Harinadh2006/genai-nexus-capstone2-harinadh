@@ -465,6 +465,11 @@ def request_approval(
         if not deploy_id:
             raise ValueError("Rollback approval requires a deployment ID.")
 
+        if replicas is not None:
+            raise ValueError(
+                "Rollback approval must not include a replica count."
+            )
+
         deployment = backend.get_deployment(deploy_id)
 
         if (
@@ -480,8 +485,24 @@ def request_approval(
                 "Only the currently live deployment can be rolled back."
             )
 
-    if action == "scale" and replicas is None:
-        raise ValueError("Scale approval requires a replica count.")
+    elif action == "restart":
+        if deploy_id is not None or replicas is not None:
+            raise ValueError(
+                "Restart approval must not include a deployment ID or replica count."
+            )
+
+    elif action == "scale":
+        if replicas is None:
+            raise ValueError("Scale approval requires a replica count.")
+
+        if deploy_id is not None:
+            raise ValueError(
+                "Scale approval must not include a deployment ID."
+            )
+
+        if not isinstance(replicas, int) or isinstance(replicas, bool):
+            raise ValueError("Replica count must be an integer.")
+
 
     return backend.request_approval(
         action=action,

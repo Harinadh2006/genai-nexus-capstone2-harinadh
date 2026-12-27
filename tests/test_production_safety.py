@@ -96,3 +96,55 @@ def test_active_freeze_blocks_sev2_production_change(monkeypatch):
             incident_id="INC-3404",
             approval_id="APR-MOCK",
         )
+
+def test_restart_approval_rejects_extra_arguments(monkeypatch):
+    setup_test_user(monkeypatch)
+
+    from server.backend_tools import request_approval
+
+    with pytest.raises(ValueError, match="must not include"):
+        request_approval(
+            action="restart",
+            service="checkout",
+            environment="production",
+            reason="Invalid restart request test",
+            requested_by="E1063",
+            deploy_id="DEP-001",
+            incident_id="INC-3403",
+        )
+
+
+def test_rollback_approval_rejects_replicas(monkeypatch):
+    setup_test_user(monkeypatch)
+
+    from server.backend_tools import request_approval
+
+    with pytest.raises(ValueError, match="must not include"):
+        request_approval(
+            action="rollback",
+            service="checkout",
+            environment="production",
+            reason="Invalid rollback request test",
+            requested_by="E1063",
+            deploy_id="DEP-001",
+            replicas=3,
+            incident_id="INC-3403",
+        )
+
+
+def test_scale_approval_rejects_deployment_id(monkeypatch):
+    setup_test_user(monkeypatch)
+
+    from server.backend_tools import request_approval
+
+    with pytest.raises(ValueError, match="must not include"):
+        request_approval(
+            action="scale",
+            service="checkout",
+            environment="production",
+            reason="Invalid scale request test",
+            requested_by="E1063",
+            replicas=3,
+            deploy_id="DEP-001",
+            incident_id="INC-3403",
+        )
