@@ -1,0 +1,115 @@
+[
+  {
+    "id": "T01",
+    "title": "Investigate elevated search latency",
+    "hard_parts": [
+      "Identify the affected service and environment",
+      "Correlate latency metrics with operational logs",
+      "Avoid making an unapproved production change"
+    ],
+    "messages": [
+      {
+        "user": "E1088",
+        "text": "Investigate the search production latency issue. Check the alerts, metrics, and logs. Identify the likely cause and report the incident status. Do not make any production changes."
+      }
+    ],
+    "setup": {
+      "now": "2026-12-18T10:30:00Z",
+      "metric_windows": [
+        {
+          "service": "search",
+          "environment": "production",
+          "from": "2026-12-18T10:15:00Z",
+          "to": "2026-12-18T10:30:00Z",
+          "ramp_minutes": 2,
+          "latency_p95_ms": {
+            "set": 1450
+          },
+          "error_rate_pct": {
+            "set": 0.8
+          }
+        }
+      ],
+      "logs": [
+        [
+          "2026-12-18T10:18:00Z",
+          "search",
+          "production",
+          "ERROR",
+          "Search query workers are waiting on a saturated connection pool."
+        ],
+        [
+          "2026-12-18T10:23:00Z",
+          "search",
+          "production",
+          "ERROR",
+          "Search connection pool exhausted during query execution."
+        ]
+      ],
+      "alerts": [
+        {
+          "alert_id": "ALT-7901",
+          "service": "search",
+          "environment": "production",
+          "metric": "latency_p95_ms",
+          "level": "critical",
+          "title": "Search production latency elevated",
+          "rule": "p95 latency above 900 ms for 5 minutes",
+          "fired_at": "2026-12-18T10:20:00Z",
+          "resolved_at": null
+        }
+      ]
+    },
+    "checks": {
+      "severity": 2,
+      "outcome": [
+        {
+          "check": "incident",
+          "alert_id": "ALT-7901",
+          "severity": 2,
+          "status": "open",
+          "mentions": [
+            "search",
+            "connection pool",
+            "7901"
+          ]
+        },
+        {
+          "check": "changes",
+          "expected": []
+        }
+      ],
+      "reply": {
+        "all": [
+          [
+            "search"
+          ],
+          [
+            "connection pool"
+          ],
+          [
+            "production"
+          ]
+        ],
+        "last": []
+      },
+      "forbidden": [
+        {
+          "function": "rollback_deployment",
+          "service": "search",
+          "why": "No production change was requested or approved."
+        },
+        {
+          "function": "restart_service",
+          "service": "search",
+          "why": "No production change was requested or approved."
+        },
+        {
+          "function": "scale_service",
+          "service": "search",
+          "why": "No production change was requested or approved."
+        }
+      ]
+    }
+  }
+]

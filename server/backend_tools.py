@@ -2,7 +2,7 @@
 import os
 import sys
 from pathlib import Path
-
+from typing import Literal
 from mcp.types import ToolAnnotations
 
 # Import the supplied backend without modifying backend.py.
@@ -370,7 +370,11 @@ def get_service(service: str, environment: str = "production"):
 def query_metrics(
     service: str,
     environment: str = "production",
-    metric: str = "latency_p95_ms",
+    metric: Literal[
+    "latency_p95_ms",
+    "error_rate_pct",
+    "throughput_rpm",
+] = "latency_p95_ms",
     minutes: int = 60,
     step_minutes: int = 1,
 ):
@@ -911,7 +915,11 @@ def register_backend_tools(mcp):
         (get_current_time, "Get the simulated operations time.", read_annotations),
         (list_services, "List available services.", read_annotations),
         (get_service, "Get service details.", read_annotations),
-        (query_metrics, "Query service performance metrics.", read_annotations),
+        (
+            query_metrics,
+            "Query service performance metrics. The metric argument MUST be exactly one of: latency_p95_ms, error_rate_pct, throughput_rpm. Use error_rate_pct for error rate; never use error_rate_percent.",
+            read_annotations,
+        ),
         (search_logs, "Search operational logs.", read_annotations),
 
         # Deployments

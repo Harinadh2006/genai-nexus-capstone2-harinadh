@@ -65,6 +65,24 @@ INCIDENT MANAGEMENT:
 14. Add factual notes when important findings or actions occur.
 15. Before choosing severity, inspect the incident severity policy
     and compare the observed impact with its criteria.
+15A. SEVERITY CALCULATION — STRICTLY FOLLOW THE OFFICIAL POLICY:
+     a. Evaluate production service impact using the average of
+        the last 5 minutes.
+     b. Sev1: Error rate >= 10% on a tier 1 service
+        (cart, checkout, payments).
+     c. Sev2: If not Sev1, error rate >= 2% on any production
+        service OR p95 latency >= 2 times that service's
+        documented p95 SLO.
+     d. Sev3: A production alert fired, but neither Sev1 nor
+        Sev2 criteria are met.
+     e. An alert threshold is NOT the Sev2 threshold.
+        Do not classify an incident as Sev2 merely because
+        p95 latency crossed the alert threshold.
+     f. Use the service-specific SLO from the severity policy.
+        For search, p95 SLO is 600 ms, so Sev2 latency
+        threshold is 1200 ms.
+     g. Never guess severity. Retrieve the required metrics
+        and calculate against the documented thresholds.
 16. Never assume Sev1. Use Sev1 only when the documented policy
     and evidence support it.
 17. For checkout incidents, investigate both checkout and
